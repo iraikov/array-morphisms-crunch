@@ -265,6 +265,17 @@ What it runs:
   integer scans. The combining expression may use table ops, `cast` and
   `if` (see below), and the elements of the scan's extra (aux) arrays at
   the same position.
+- gathers (`morph-gather`, `morph-gather-along`) and reductions by
+  index (`morph-reduce-by-index` and its along form) over spaces of up to
+  rank 6, along any axis, with batch axes, from and into strided arrays,
+  with `+`, `*`, `max` or `min`, of any of the dtypes above. They include
+  the embedding lookup and its gradient, which without the code generator
+  run as row copies and row additions in Scheme. The source and output of a gather, and the values
+  and destination of a reduction, have one dtype; the indices may be s32,
+  s64, f32 or f64. A gather is split across threads like a map. A
+  reduction by index runs on one thread and combines its values in the
+  row-major order of their positions, rounding after every step, so it
+  gives the host's result bit for bit.
 
 The operands may be f32, f64, s32, s64 or u32, mixed as the body needs.
 A body may contain `(if (rel x y) a b)`, with `rel` one of `<`, `>`, `<=`,
@@ -291,6 +302,14 @@ range of its dtype, the kernel stops and the segop runs on the host for
 that call. Kernels are split across threads like the threaded
 activation kernels, and their results do not depend on the number of
 threads.
+
+Gathers and reductions by index read their indices from the index buffer
+at every run, so a plan whose indices are rebound between runs uses the
+new ones. An index out of range in mode `error`, a float index that is
+not an integer, and a NaN or infinite index make the kernel stop; the
+segop then runs on the host for that call, which raises the error. In
+mode `fill` a gather stores the fill, and in mode `skip` a reduction
+drops the value.
 
 **When kernels are compiled.** The kernels of a plan are compiled
 together, as one module, when the plan is compiled, which is at the
@@ -325,7 +344,8 @@ the fused segops of every class.
 
 **Reports.** The timing profile and `replay-plan-stats` name the
 generated kernels `segop/codegen-map`, `segop/codegen-red`,
-`segop/codegen-epilogue` and `segop/codegen-scan`. `replay-plan-stats` also reports, under
+`segop/codegen-epilogue`, `segop/codegen-scan`, `segop/codegen-gather` and
+`segop/codegen-reduce-by-index`. `replay-plan-stats` also reports, under
 `crunch-codegen`, how many of the plan's segops became kernels, and how
 many of those were compiled, loaded from the cache, or could not be
 compiled. `crunch-codegen-stats` gives the same totals for the whole
@@ -531,9 +551,11 @@ on:
 
 They are kept as regression checks against future crunch or CHICKEN releases.
 `tests/run.scm` runs the activation (including the binary, reduction and copy
-kernels), BLAS, convolution, threading, optimizer and code generation
-suites. The code generation tests compare every generated kernel with the
+kernels), BLAS, convolution, threading, optimizer, code generation, SSA
+function and gather suites. The code generation tests compare every generated kernel with the
 reference interpreter of array-morphisms and with the Scheme executor it
 replaces, bit for bit.
-`tests/bench-threaded-activations.scm` is an informational benchmark;
-compile it with `csc -O3`.
+`tests/bench-threaded-activations.scm` and `tests/bench-embedding.scm`
+(an embedding lookup as a gather against the one-hot product, and the
+generated gather and reduction kernels against the Scheme loops) are
+informational benchmarks; compile them with `csc -O3`.

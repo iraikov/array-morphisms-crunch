@@ -22,5 +22,6 @@
 (include-relative "test-crunch-optimizers.scm")
 (include-relative "test-crunch-codegen.scm")
 (include-relative "test-crunch-ssa-function.scm")
+(include-relative "test-crunch-gather.scm")
 
 (exit (min 255 (test-failure-count)))

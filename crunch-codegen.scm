@@ -10,9 +10,12 @@
 ;;; affine maps (identities, broadcasts, permutations and views) and whose
 ;;; bodies the typed translator of crunch-translate.scm accepts, with
 ;;; operands of dtypes f32, f64, s32, s64 and u32, mixed as the bodies
-;;; need.  Each kernel is fixed in the rank of its space, its bodies and
-;;; the dtypes of its operands; the extents, offsets and strides are passed
-;;; when it runs, so one kernel serves every batch size and layout.
+;;; need; the seg-reduces and seg-scans of the same kinds; and the
+;;; gathers and reductions by index that array-morphisms lowers to segops
+;;; with (in k) maps, reading their indices at every run.  Each kernel is
+;;; fixed in the rank of its space, its bodies and the dtypes of its
+;;; operands; the extents, offsets and strides are passed when it runs, so
+;;; one kernel serves every batch size and layout.
 ;;;
 ;;; While a plan is compiled the backend gives each segop it takes an
 ;;; executor cell holding the executor that the backends after it would
@@ -215,7 +218,7 @@
   ;;;; ============================================================
 
   ;; A kernel to generate.
-  ;;   kind:       map
+  ;;   kind:       map, red, scan, gather or rbi
   ;;   rank:       rank of the iteration space
   ;;   in-dtypes:  dtypes of the inputs, in the order of the canonical bodies
   ;;   out-dtypes: dtypes of the outputs
@@ -322,13 +325,32 @@
         (sum-form (cons `(+ ,(car forms) ,(cadr forms)) (cddr forms)))))
 
   (define (map-kernel-forms k spec)
-    (let* ((r      (kspec-rank spec))
-           (ins    (kspec-in-dtypes spec))
+    (let* ((ins    (kspec-in-dtypes spec))
            (outs   (kspec-out-dtypes spec))
            (n      (length ins))
            (m      (length outs))
-           (nops   (+ n m))
-           (name   (sym "am_g" id-placeholder "_k" k))
+           (dt-of  (lambda (j) (if (< j n) (list-ref ins j) (list-ref outs (- j n)))))
+           (v      (lambda (j) (sym "%v" j))))
+      (strided-kernel-forms
+       (sym "am_g" id-placeholder "_k" k) (kspec-rank spec) (append ins outs) '()
+       ;; the statements computing one point, given the offset form of
+       ;; each operand
+       (lambda (off)
+         (let ((tr (translate-map-bodies (kspec-bodies spec) ins
+                                         (lambda (j) `(,(vector-ref-name (dt-of j)) ,(v j) ,(off j))))))
+           `(let* ,(car tr)
+              ,@(map (lambda (j atom)
+                       (let-values (((form fails?) (typed-store-form (dt-of (+ n j)) atom helper-name)))
+                         `(,(vector-set-name (dt-of (+ n j))) ,(v (+ n j)) ,(off (+ n j)) ,form)))
+                     (iota m) (cadr tr))))))))
+
+  ;; The signature and definition of a kernel named name over a space of
+  ;; rank r whose operands, one vector each, have the dtypes dts and the
+  ;; linear forms read from ip as described above.  extra are further
+  ;; let* bindings of the kernel's parameters, and (point off) gives the
+  ;; statements of one point from the offset form (off j) of each operand.
+  (define (strided-kernel-forms name r dts extra point)
+    (let* ((nops   (length dts))
            (v      (lambda (j) (sym "%v" j)))
            (e      (lambda (d) (sym "%e" d)))
            (b      (lambda (j) (sym "%b" j)))
@@ -337,7 +359,7 @@
            (o      (lambda (j) (sym "%o" j)))
            (ops    (iota nops))
            (dims   (iota r))
-           (dt-of  (lambda (j) (if (< j n) (list-ref ins j) (list-ref outs (- j n)))))
+           (dt-of  (lambda (j) (list-ref dts j)))
            (params (append (map (lambda (d) (list (e d) `(s64vector-ref ip ,d))) dims)
                            (apply append
                                   (map (lambda (j)
@@ -345,23 +367,14 @@
                                            (cons (list (b j) `(s64vector-ref ip ,at))
                                                  (map (lambda (d) (list (c j d) `(s64vector-ref ip ,(+ at 1 d))))
                                                       dims))))
-                                       ops))))
-           ;; the statements computing one point, given the offset form of
-           ;; each operand
-           (point  (lambda (off)
-                     (let ((tr (translate-map-bodies (kspec-bodies spec) ins
-                                                     (lambda (j) `(,(vector-ref-name (dt-of j)) ,(v j) ,(off j))))))
-                       `(let* ,(car tr)
-                          ,@(map (lambda (j atom)
-                                   (let-values (((form fails?) (typed-store-form (dt-of (+ n j)) atom helper-name)))
-                                     `(,(vector-set-name (dt-of (+ n j))) ,(v (+ n j)) ,(off (+ n j)) ,form)))
-                                 (iota m) (cadr tr))))))
+                                       ops))
+                           extra))
            (sig    `(: (,name integer integer s64vector f64vector ,@(map (lambda (j) (vector-type (dt-of j))) ops))
                        void)))
       (if (= r 0)
           (list sig
                 `(define (,name start end ip sc ,@(map v ops))
-                   (let* ,(map (lambda (j) (list (b j) `(s64vector-ref ip ,j))) ops)
+                   (let* ,(append (map (lambda (j) (list (b j) `(s64vector-ref ip ,j))) ops) extra)
                      (when (< start end)
                        ,(point b)))))
           (let* ((last (- r 1))
@@ -873,11 +886,163 @@
                             (begin ,single (set! %step 1)))
                        single)))))))))
 
+;;; A gather kernel is a seg-map kernel over three operands: the source
+  ;;; read at the affine part of its map (operand 0), the indices (operand
+  ;;; 1) and the output (operand 2).  After their linear forms ip holds the
+  ;;; stride and the extent of the indexed axis of the source and, for an
+  ;;; integer dtype, the fill; sc holds the fill of a float dtype.  At each
+  ;;; point the kernel reads the index j and copies source element
+  ;;; base + stride * j to the output when 0 <= j < extent; otherwise it
+  ;;; stores the fill (miss fill) or sets the failure flag (miss error).  A
+  ;;; float index that is not an integer also sets the flag, so the host
+  ;;; executor then runs the segop and reports the error.  The kernel's
+  ;;; bodies field is (miss).
+
+  ;; The form reading an index of dtype dt with form read, as an integer.
+  (define (index-read-form dt read)
+    (if (codegen-float-dtype? dt) `(,(helper-name 'fidx) ,read) read))
+
+  (define (gather-kernel-forms k spec)
+    (let* ((r     (kspec-rank spec))
+           (sdt   (car (kspec-in-dtypes spec)))
+           (idt   (cadr (kspec-in-dtypes spec)))
+           (odt   (car (kspec-out-dtypes spec)))
+           (fill? (eq? (car (kspec-bodies spec)) 'fill))
+           (at    (+ r (* 3 (+ r 1)))))
+      (strided-kernel-forms
+       (sym "am_g" id-placeholder "_k" k) r (list sdt idt odt)
+       `((%gs (s64vector-ref ip ,at))
+         (%gx (s64vector-ref ip ,(+ at 1)))
+         (%gf ,(if (codegen-float-dtype? odt) '(f64vector-ref sc 0) `(s64vector-ref ip ,(+ at 2)))))
+       (lambda (off)
+         `(let ((%j ,(index-read-form idt `(,(vector-ref-name idt) %v1 ,(off 1))))
+                (%bad 0))
+            (if (and (>= %j 0) (< %j %gx))
+                (,(vector-set-name odt) %v2 ,(off 2) (,(vector-ref-name sdt) %v0 (+ ,(off 0) (* %gs %j))))
+                ,(if fill?
+                     `(,(vector-set-name odt) %v2 ,(off 2) %gf)
+                     `(set! %bad (,(helper-name 'oob) %j)))))))))
+
+  ;;; A reduce-by-index kernel runs as one job on one thread.  Its vectors
+  ;;; are the values, the indices, the init and the destination.  ip holds
+  ;;; the extents of the space and the linear forms of the values, the
+  ;;; indices and the affine part of the destination's map over the space,
+  ;;; then the extents of the destination, the linear form of the init over
+  ;;; them, the destination's own offset and strides, and the stride and
+  ;;; extent of the indexed axis.  The kernel copies the init into the
+  ;;; destination, then visits the points of the space in row-major order
+  ;;; and combines each value into the destination element its index names,
+  ;;; rounding to the destination dtype after every step, as the host
+  ;;; executor does.  A value whose index is out of range is dropped (miss
+  ;;; skip) or sets the failure flag (miss error), and so does a float index
+  ;;; that is not an integer.  The kernel's bodies field is
+  ;;; (op miss dest-rank).
+
+  (define (rbi-kernel-forms k spec)
+    (let* ((r     (kspec-rank spec))
+           (op    (car (kspec-bodies spec)))
+           (skip? (eq? (cadr (kspec-bodies spec)) 'skip))
+           (rd    (caddr (kspec-bodies spec)))
+           (vdt   (car (kspec-in-dtypes spec)))
+           (idt   (cadr (kspec-in-dtypes spec)))
+           (ndt   (caddr (kspec-in-dtypes spec)))
+           (ddt   (car (kspec-out-dtypes spec)))
+           (name  (sym "am_g" id-placeholder "_k" k))
+           (e     (lambda (d) (sym "%e" d)))
+           (b     (lambda (j) (sym "%b" j)))
+           (c     (lambda (j d) (sym "%c" j "_" d)))
+           (i     (lambda (d) (sym "%i" d)))
+           (f     (lambda (u) (sym "%f" u)))
+           (u     (lambda (u) (sym "%u" u)))
+           (nc    (lambda (u) (sym "%nc" u)))
+           (ds    (lambda (u) (sym "%ds" u)))
+           (dims  (iota r))
+           (udims (iota rd))
+           (at1   (+ r (* 3 (+ r 1))))
+           (at2   (+ at1 rd))
+           (at3   (+ at2 rd 1))
+           (at4   (+ at3 rd 1))
+           (params (append (map (lambda (d) (list (e d) `(s64vector-ref ip ,d))) dims)
+                           (apply append
+                                  (map (lambda (j)
+                                         (let ((at (+ r (* j (+ r 1)))))
+                                           (cons (list (b j) `(s64vector-ref ip ,at))
+                                                 (map (lambda (d) (list (c j d) `(s64vector-ref ip ,(+ at 1 d))))
+                                                      dims))))
+                                       '(0 1 2)))
+                           (map (lambda (x) (list (f x) `(s64vector-ref ip ,(+ at1 x)))) udims)
+                           (list (list '%nb `(s64vector-ref ip ,at2)))
+                           (map (lambda (x) (list (nc x) `(s64vector-ref ip ,(+ at2 1 x)))) udims)
+                           (list (list '%db `(s64vector-ref ip ,at3)))
+                           (map (lambda (x) (list (ds x) `(s64vector-ref ip ,(+ at3 1 x)))) udims)
+                           `((%gs (s64vector-ref ip ,at4))
+                             (%gx (s64vector-ref ip ,(+ at4 1))))))
+           ;; body inside loops over the variables vars, each from 0 to its
+           ;; extent in exts, the first outermost
+           (nest  (lambda (vars exts body)
+                    (let loop ((xs vars) (ns exts))
+                      (if (null? xs)
+                          body
+                          `(do ((,(car xs) 0 (+ ,(car xs) 1))) ((= ,(car xs) ,(car ns)))
+                             ,(loop (cdr xs) (cdr ns)))))))
+           (copy  (nest (map u udims) (map f udims)
+                        `(,(vector-set-name ddt) %v3
+                          ,(sum-form (cons '%db (map (lambda (x) `(* ,(ds x) ,(u x))) udims)))
+                          (,(vector-ref-name ndt) %v2
+                           ,(sum-form (cons '%nb (map (lambda (x) `(* ,(nc x) ,(u x))) udims)))))))
+           (off   (lambda (j) (sum-form (cons (b j) (map (lambda (d) `(* ,(c j d) ,(i d))) dims)))))
+           (comb  (let-values (((form fails?)
+                                (typed-combine-form op (cons '%a (codegen-dtype-type ddt))
+                                                    (cons '%x (codegen-dtype-type vdt)) ddt helper-name)))
+                    form))
+           (point `(let ((%j ,(index-read-form idt `(,(vector-ref-name idt) %v1 ,(off 1)))))
+                     (if (and (>= %j 0) (< %j %gx))
+                         (let* ((%pos (+ ,(off 2) (* %gs %j)))
+                                (%a (,(vector-ref-name ddt) %v3 %pos))
+                                (%x (,(vector-ref-name vdt) %v0 ,(off 0))))
+                           (,(vector-set-name ddt) %v3 %pos ,comb))
+                         ,(if skip? '(set! %bad 0) `(set! %bad (,(helper-name 'oob) %j))))))
+           (walk  (nest (map i dims) (map e dims)
+                        point)))
+      (list
+       `(: (,name integer integer s64vector f64vector ,@(map vector-type (list vdt idt ndt ddt))) void)
+       `(define (,name start end ip sc %v0 %v1 %v2 %v3)
+          (let* ,params
+            (let ((%bad 0))
+              (when (< start end)
+                ,copy
+                ,walk)))))))
+
+  ;; yes when a reduce-by-index kernel with these parts can set the
+  ;; failure flag, no otherwise.
+  (define (rbi-may-fail? op miss idt ddt)
+    (let-values (((form fails?) (typed-combine-form op (cons '%a (codegen-dtype-type ddt))
+                                                    (cons '%x (codegen-dtype-type ddt)) ddt helper-name)))
+      (if (or fails? (eq? miss 'error) (codegen-float-dtype? idt)) 'yes 'no)))
+
+  ;; The crunch definitions of the index helpers of gather and
+  ;; reduce-by-index kernels: fidx converts a float index to an integer,
+  ;; setting the failure flag for NaN, an infinity or a value that is not
+  ;; an integer, and giving -1 (out of range) for an integer of magnitude
+  ;; 2^62 or more; oob sets the flag.
+  (define (index-helper-definitions)
+    (let ((fail (string-append (flag-name) " = 1; return 0;")))
+      (list `(define ,(helper-name 'fidx)
+               (c-lambda ((float x)) integer
+                         ,(string-append "if (!(x - x == 0.0)) { " fail " }"
+                                         " if (x >= 0x1p62 || x <= -0x1p62) return -1;"
+                                         " long t = (long)x; if ((double)t != x) { " fail " }"
+                                         " return t;")))
+            `(define ,(helper-name 'oob)
+               (c-lambda ((integer j)) integer ,(string-append "(void)j; " fail))))))
+
   (define (kernel-forms k spec)
     (case (kspec-kind spec)
       ((map) (map-kernel-forms k spec))
       ((red) (red-kernel-forms k spec))
       ((scan) (scan-kernel-forms k spec))
+      ((gather) (gather-kernel-forms k spec))
+      ((rbi) (rbi-kernel-forms k spec))
       (else (error 'crunch-codegen "unknown kernel kind" (kspec-kind spec)))))
 
   ;; The C run procedure of kernel k (see crunch-dispatch-n.h).
@@ -914,6 +1079,9 @@
                                                "static volatile int " (flag-name) " = 0;\n"))
               (crunch
                ,@(typed-helper-definitions helper-name (flag-name))
+               ,@(if (any (lambda (s) (memq (kspec-kind s) '(gather rbi))) specs)
+                     (index-helper-definitions)
+                     '())
                ,@(apply append (map kernel-forms ks specs)))
               (foreign-declare ,(apply string-append (map kernel-run-c ks specs)))
               (crunch-codegen-install-module!
@@ -1455,14 +1623,153 @@
                                            (car batch)))
                            (cons 'segop/codegen-scan (segop-executor-cell-executor cell))))))))))
 
+;;; Gathers and reductions by index take the forms that the lowering of
+  ;;; array-morphisms gives them: a seg-map with body (in 0) whose input 0
+  ;;; is read through a map with one (in 1) entry and input 1 holds the
+  ;;; indices, and a seg-reduce-by-index with one result whose body is
+  ;;; (in 0), whose values are input 0 and whose indices are input 1.  The
+  ;;; layouts of the operands are passed at run time, as for any kernel.
+
+  (define index-dtypes '(s32 s64 f32 f64))
+
+  ;; The fill of a gather into dtype dt as the kernel takes it, or #f.
+  (define (kernel-fill fill dt)
+    (cond ((codegen-float-dtype? dt) (exact->inexact fill))
+          ((and (integer? fill) (exact? fill)) fill)
+          ((and (integer? fill) (finite? fill)) (inexact->exact fill))
+          (else #f)))
+
+  (define (gather-select sg space ins outs bodies)
+    (let ((rank (vector-length space)))
+      (and (<= rank max-rank)
+           (= (length ins) 2) (= (length outs) 1)
+           (equal? bodies '((in 0)))
+           (let* ((src   (car ins))
+                  (idx   (cadr ins))
+                  (out   (car outs))
+                  (sdt   (segop-operand-dtype src))
+                  (idt   (segop-operand-dtype idx))
+                  (odt   (segop-operand-dtype out))
+                  (parts (segop-operand-indirect-parts src rank))
+                  (miss  (and parts (vector-ref parts 4)))
+                  (fill  (and parts (kernel-fill (vector-ref parts 5) odt)))
+                  (ilin  (segop-operand-linear idx rank))
+                  (olin  (segop-operand-linear out rank)))
+             (and parts fill ilin olin
+                  (memq miss '(fill error))
+                  (segop-operand-plain-index? idx rank)
+                  (eq? sdt odt)
+                  (memq sdt codegen-dtypes)
+                  (memq idt index-dtypes)
+                  (let ((host (select-segop-executor sg 'crunch-codegen)))
+                    (and host
+                         (let* ((bodies (list miss))
+                                (spec   (make-kspec 'gather rank (list sdt idt) (list odt) bodies
+                                                    (kspec-key-string 'gather rank (list sdt idt) (list odt)
+                                                                      bodies)))
+                                (fails? (or (eq? miss 'error) (codegen-float-dtype? idt)))
+                                (ip     (list->s64vector
+                                         (append (s64vector->list
+                                                  (kernel-ip space (list (cons (vector-ref parts 0) (vector-ref parts 1))
+                                                                         ilin olin)))
+                                                 (list (vector-ref parts 2) (vector-ref parts 3)
+                                                       (if (codegen-float-dtype? odt) 0 fill)))))
+                                (sc     (f64vector (if (codegen-float-dtype? odt) fill 0.0)))
+                                (cell   (make-segop-executor-cell (cdr host)))
+                                (batch  (plan-batch)))
+                           (set-car! batch
+                                     (cons (cons spec
+                                                 (lambda (kern)
+                                                   (segop-executor-cell-set!
+                                                    cell
+                                                    (kernel-executor kern fails? (shape-size space)
+                                                                     (map segop-operand-slot (list src idx)) 1
+                                                                     ip sc (kernel-esz (list sdt idt odt))
+                                                                     (cdr host)))))
+                                           (car batch)))
+                           (cons 'segop/codegen-gather (segop-executor-cell-executor cell))))))))))
+
+  (define (rbi-select sg space ins results)
+    (let ((rank (vector-length space)))
+      (and (<= rank max-rank)
+           (= (length ins) 2) (= (length results) 1)
+           (let* ((res   (car results))
+                  (dest  (rbi-result-dest res))
+                  (init  (rbi-result-init res))
+                  (spec  (rbi-result-combine res))
+                  (op    (combine-spec-op spec))
+                  (vals  (car ins))
+                  (idx   (cadr ins))
+                  (vdt   (segop-operand-dtype vals))
+                  (idt   (segop-operand-dtype idx))
+                  (ddt   (segop-operand-dtype dest))
+                  (dshape (segop-operand-shape dest))
+                  (rd    (vector-length dshape)))
+             (and init
+                  (<= rd max-rank)
+                  (equal? (rbi-result-body res) '(in 0))
+                  (memq op '(add mul max min))
+                  (eq? (combine-spec-acc-dtype spec) ddt)
+                  (eq? vdt ddt)
+                  (eq? (segop-operand-dtype init) ddt)
+                  (memq ddt codegen-dtypes)
+                  (memq idt index-dtypes)
+                  (segop-operand-plain-index? idx rank)
+                  (not (index-map-indirect? (segop-operand-map vals)))
+                  (let ((parts (segop-operand-indirect-parts dest rank))
+                        (vlin  (segop-operand-linear vals rank))
+                        (ilin  (segop-operand-linear idx rank))
+                        (nlin  (segop-operand-linear init rd)))
+                    (and parts vlin ilin nlin
+                         (memq (vector-ref parts 4) '(skip error))
+                         (let ((host (select-segop-executor sg 'crunch-codegen)))
+                           (and host
+                                (let* ((miss   (vector-ref parts 4))
+                                       (bodies (list op miss rd))
+                                       (in-dts (list vdt idt ddt))
+                                       (kspec  (make-kspec 'rbi rank in-dts (list ddt) bodies
+                                                           (kspec-key-string 'rbi rank in-dts (list ddt) bodies)))
+                                       (fails? (eq? 'yes (rbi-may-fail? op miss idt ddt)))
+                                       (ip     (list->s64vector
+                                                (append
+                                                 (s64vector->list
+                                                  (kernel-ip space (list vlin ilin
+                                                                         (cons (vector-ref parts 0) (vector-ref parts 1)))))
+                                                 (vector->list dshape)
+                                                 (cons (car nlin) (vector->list (cdr nlin)))
+                                                 (cons (segop-operand-offset dest)
+                                                       (vector->list (segop-operand-strides dest)))
+                                                 (list (vector-ref parts 2) (vector-ref parts 3)))))
+                                       (cell   (make-segop-executor-cell (cdr host)))
+                                       (batch  (plan-batch)))
+                                  (set-car! batch
+                                            (cons (cons kspec
+                                                        (lambda (kern)
+                                                          (segop-executor-cell-set!
+                                                           cell
+                                                           ;; one point: the kernel runs the whole
+                                                           ;; space as one job, in sequential order
+                                                           (kernel-executor kern fails? 1
+                                                                            (map segop-operand-slot (list vals idx init)) 1
+                                                                            ip no-scalars
+                                                                            (kernel-esz (list vdt idt ddt ddt))
+                                                                            (cdr host)))))
+                                                  (car batch)))
+                                  (cons 'segop/codegen-reduce-by-index
+                                        (segop-executor-cell-executor cell))))))))))))
+
   (define (codegen-select sg)
     (and (crunch-codegen)
          (segop-plan-context)
          (cases segop sg
-           (seg-map (space ins outs bodies fallback) (map-select sg space ins outs bodies))
+           (seg-map (space ins outs bodies fallback)
+             (if (any (lambda (o) (index-map-indirect? (segop-operand-map o))) ins)
+                 (gather-select sg space ins outs bodies)
+                 (map-select sg space ins outs bodies)))
            (seg-reduce (space nred ins results map-outs fallback)
              (and (> nred 0) (red-select sg space nred ins results map-outs)))
            (seg-scan (space ins results fallback) (scan-select sg space ins results))
+           (seg-reduce-by-index (space ins results fallback) (rbi-select sg space ins results))
            (else #f))))
 
   ;;;; ============================================================
