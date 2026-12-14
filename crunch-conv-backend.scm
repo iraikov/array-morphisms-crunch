@@ -20,6 +20,7 @@
 ;;;   conv-fwd:         col = im2col(src); out = col wt; out += bias
 ;;;   conv-bwd-data:    col = g wt^T;      dx  = col2im(col)
 ;;;   conv-bwd-weights: col = im2col(src); dwt = col^T g
+;;;   conv-bwd-weights-t: col = im2col(src); dw = g^T col, the transpose of dwt
 ;;;
 ;;; All convolution kernels are f32 only, as in the other backends.
 ;;;
@@ -41,7 +42,9 @@
    crunch-conv-bwd-weights-im2col-f32
    crunch-conv-fwd-nhwc-im2col-f32
    crunch-conv-bwd-data-nhwc-im2col-f32
-   crunch-conv-bwd-weights-nhwc-im2col-f32)
+   crunch-conv-bwd-weights-nhwc-im2col-f32
+   crunch-conv-bwd-weights-t-im2col-f32
+   crunch-conv-bwd-weights-t-nhwc-im2col-f32)
 
   (import scheme (chicken base) (chicken foreign) (chicken number-vector) crunch)
   (import array-morphisms-blas-exec)
@@ -253,6 +256,7 @@
   ;;;   g is [M, N] = [M, out-ch], wt is [K, N] = [fan-in, out-ch].
   ;;; conv-bwd-weights: dwt col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW
   ;;;   dwt is [fan-in, out-ch].
+  ;;; conv-bwd-weights-t: the same arguments, writing dw [out-ch, fan-in].
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
   (define (crunch-conv-fwd-im2col-f32 out bias col src wt M N K out-ch Nbatch C H W KH KW SH SW PH PW OH OW)
@@ -268,6 +272,10 @@
     (crunch-im2col-nchw-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
     (crunch-sgemm-strided fan-in out-ch M 1.0 col fan-in 'trans g out-ch 'no-trans 0.0 dwt))
 
+  (define (crunch-conv-bwd-weights-t-im2col-f32 dw col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW)
+    (crunch-im2col-nchw-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
+    (crunch-sgemm-strided out-ch fan-in M 1.0 g out-ch 'trans col fan-in 'no-trans 0.0 dw))
+
   (define (crunch-conv-fwd-nhwc-im2col-f32 out bias col src wt M N K out-ch Nbatch C H W KH KW SH SW PH PW OH OW)
     (crunch-im2col-nhwc-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
     (crunch-sgemm M N K 1.0 col wt 0.0 out)
@@ -280,6 +288,10 @@
   (define (crunch-conv-bwd-weights-nhwc-im2col-f32 dwt col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW)
     (crunch-im2col-nhwc-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
     (crunch-sgemm-strided fan-in out-ch M 1.0 col fan-in 'trans g out-ch 'no-trans 0.0 dwt))
+
+  (define (crunch-conv-bwd-weights-t-nhwc-im2col-f32 dw col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW)
+    (crunch-im2col-nhwc-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
+    (crunch-sgemm-strided out-ch fan-in M 1.0 g out-ch 'trans col fan-in 'no-trans 0.0 dw))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Public Constructor
@@ -306,6 +318,8 @@
      crunch-conv-bwd-data-nhwc-im2col-f32
      crunch-conv-bwd-weights-nhwc-im2col-f32
      crunch-dgemm-offset   crunch-sgemm-offset    ; gemm-offset-f64   gemm-offset-f32
-     crunch-ddot-offset    crunch-sdot-offset))   ; dot-offset-f64    dot-offset-f32
+     crunch-ddot-offset    crunch-sdot-offset     ; dot-offset-f64    dot-offset-f32
+     crunch-conv-bwd-weights-t-im2col-f32
+     crunch-conv-bwd-weights-t-nhwc-im2col-f32))
 
 ) ;; end module array-morphisms-crunch-conv-backend
