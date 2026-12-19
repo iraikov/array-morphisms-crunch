@@ -361,7 +361,7 @@
          (C  (gx-arr '(3 5) 'f64 2))
          (stats0 (cdr (assq 'kernels (crunch-codegen-stats))))
          (make (lambda (codegen?)
-                 (gx-with codegen? (lambda () (make-ssa-function gx-fn-build wrt: '(T) loss: 'loss)))))
+                 (gx-with codegen? (lambda () (make-ssa-function gx-fn-build wrt: '(T) scalar-output: 'loss)))))
          (gen  (make #t))
          (host (make #f))
          (call (lambda (f codegen? ids)

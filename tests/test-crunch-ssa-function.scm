@@ -137,7 +137,7 @@
   (for-each
    (lambda (dtype tol)
      (let* ((calls (map (lambda (k) (sf-kinds-args dtype k)) '(0 1 2 3)))
-            (make (lambda () (make-ssa-function sf-kinds-build wrt: '(w b s) loss: 'loss)))
+            (make (lambda () (make-ssa-function sf-kinds-build wrt: '(w b s) scalar-output: 'loss)))
             (host (sf-run make calls #f))
             (crunch (sf-run make calls #t)))
        (test-assert (sprintf "~a: generated kernels run" dtype) (sf-codegen? (cadr crunch)))
@@ -170,7 +170,7 @@
                                   (segop-backends (parameterize ((segop-backends (segop-backends)))
                                                     (when backends? (register-crunch-codegen-backend!))
                                                     (segop-backends))))
-                     (let ((f (make-ssa-function sf-recursion-build wrt: '(w) loss: 'loss)))
+                     (let ((f (make-ssa-function sf-recursion-build wrt: '(w) scalar-output: 'loss)))
                        (let loop ((k 0) (z (sf-arr (make-list 16 0.1) '(4 4) dtype)) (acc '()))
                          (if (= k 4)
                              (begin (register-activation-backend! #f)
